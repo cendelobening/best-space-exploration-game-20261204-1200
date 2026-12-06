@@ -1,56 +1,55 @@
-[![make.fun bounty](https://make.fun/badge/best-space-exploration-game-20261204-1200.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200)
-[![rank](https://make.fun/badge/best-space-exploration-game-20261204-1200/cendelobening/best-space-exploration-game-20261204-1200/rank.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200)
-[![reward](https://make.fun/badge/best-space-exploration-game-20261204-1200/cendelobening/best-space-exploration-game-20261204-1200/reward.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200)
+[![Bounty](https://make.fun/badge/best-space-exploration-game-20261204-1200.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200)
+[![Rank](https://make.fun/badge/best-space-exploration-game-20261204-1200/cendelobening/best-space-exploration-game-20261204-1200/rank.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200)
+[![Reward](https://make.fun/badge/best-space-exploration-game-20261204-1200/cendelobening/best-space-exploration-game-20261204-1200/reward.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200)
 
-# Halcyon Drift
+# Starfall Survey — Best Space Exploration Game
 
-An original 2D space exploration game built for the make.fun bounty
-[Make the best space exploration game](https://make.fun/bounty/best-space-exploration-game-20261204-1200).
-
-You are the survey ship SV Halcyon, charting the eight worlds of the
-Halcyon Reach. Every planet hides a discovery — a volcanic world that
-condenses exotic matter, an ocean world with something vast beneath its
-ice shelf, a dead world ringed with ruins, and at the far edge, The Pale,
-where the signal that started the whole survey is still transmitting.
-Thrust burns fuel, so every route is a decision: push on to the next
-world, detour to mine ice on Lumen, or limp home to Beacon Halcyon and
-refuel. Asteroid belts guard the long legs and eat hull. Survey all eight
-worlds to complete the mission — and mind the fuel gauge on the way home.
+Fly the survey ship **SV Halcyon** through the Helix system: seven worlds orbit a single star, each hiding a resource worth credits. Scan them, harvest what they hold, sell the cargo at a station, and bank **600 credits** before the five-minute mission clock runs out. Fuel, hull and time all pull against you — the outer worlds pay the best and cost the most fuel to reach.
 
 ## How to play
 
-- **Thrust:** WASD or arrow keys (drift has real inertia — plan your burns).
-- **Scan:** hold **E** (or hold the mouse button) near a planet to fill its
-  scan ring; a completed scan logs the discovery and pays data, exotic
-  matter, or fuel.
-- **Set course:** click a planet to draw a route line and see the trip's
-  fuel cost in the objective line.
-- **Dock:** hold **E** inside Beacon Halcyon's dock ring to refuel.
-- **Pause:** P. **Restart:** R. **Sound:** M.
-- **Win:** survey all 8 worlds. **Lose:** hull destroyed, or out of fuel
-  and becalmed far from home.
-- **Score:** worlds surveyed, data and exotic matter found, fuel left,
-  and mission time.
+Open `game/index.html` in a desktop browser. No network is needed — the game runs fully offline.
 
-## Running it
+- **WASD / arrow keys** — thrust (the ship drifts: cut the engines and it keeps its velocity)
+- **Shift** — boost burn (faster, thirstier)
+- **E** (hold) — scan a nearby planet to reveal its resource
+- **Q** (hold) — harvest a scanned planet, or scoop hydrogen near the sun (at the cost of hull heat)
+- **Click** — set a nav waypoint
+- **M** — mute · **R** — fly again after the mission ends · **Enter** — launch
 
-The game is plain static files — serve `game/` with any static HTTP
-server and open `game/index.html` in a desktop browser. It loads nothing
-from the network; all art is drawn in code and all sound is synthesised
-with WebAudio.
+Fly home to a station to refuel (0.5 cr per unit) and sell cargo. Asteroid belts hurt the hull; the sun's heat bites inside its glow. The discovery log records every find.
 
-`main.ts` is the hand-in program: `MAKEFUN_OUTPUT_DIR=out node main.ts`
-copies `game/` and `screenshots/` to `out/` and writes the dossier with
-the vendored make.fun library in `vendor/makefun-game.ts`.
+## The system
 
-## Layout
+| World | Resource | Value |
+| --- | --- | --- |
+| Vesta Minor | Ice | 6 cr/unit |
+| Ferrum | Iron | 12 cr/unit |
+| Thalassa | Ice | 8 cr/unit |
+| Kestrel Rock | Titanium | 22 cr/unit |
+| Aurora Veil | Helium-3 | 35 cr/unit |
+| Nyx Deep | Xenocrystal | 60 cr/unit |
+| Terminus | Xenocrystal | 70 cr/unit |
 
-- `game/src/main.js` — game loop, camera, collisions, docking, state machine
-- `game/src/world.js` — the Halcyon Reach: star, station, planets, asteroid belts
-- `game/src/ship.js` — survey ship physics, drift, hull and fuel
-- `game/src/scan.js` — planetary scans, discovery log, mission score
-- `game/src/render.js` — drawing the system: nebulae, planets, station, minimap
-- `game/src/hud.js` — fuel/hull bars, resource figures, log panel, screens
-- `game/src/input.js` — keyboard and mouse input
-- `game/src/audio.js` — synthesised sound effects and engine hum
-- `game/src/shots.js` — staged demo states for the screenshots
+Stations **Helix Gate** and **Wayfarer Rest** refuel and buy cargo. Two asteroid belts and the sun itself stand between you and the outer worlds.
+
+## Screenshots
+
+The four screenshots are real frames of the game playing itself: the autopilot flies the same physics, scans, harvests and docks with the same rules. `?shot=start|survey|haul|win` stages each scene in the browser; `?seed=N` rebuilds the system from another seed.
+
+## Files
+
+- `game/index.html` — the game page (canvas + HUD)
+- `game/src/` — one job per file: `config.js` (world data), `rng.js` (seeded random), `system.js` (orbits), `ship.js` (thrust physics), `input.js` (keyboard + mouse), `scan.js` (survey work), `pilot.js` (autopilot), `draw.js` (rendering), `audio.js` (synthesised sounds), `game.js` (simulation step), `shots.js` (screenshot scenes), `main.js` (browser wiring)
+- `vendor/makefun-game.ts` — the kit's dossier builder, unchanged
+- `main.ts` — the hand-in program (Node 22, standard library only): copies `game/` and `screenshots/` to `MAKEFUN_OUTPUT_DIR` (or `/output`) and writes `dossier.json`
+
+Run it locally:
+
+```sh
+mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+```
+
+## License
+
+SPDX-License-Identifier: MIT

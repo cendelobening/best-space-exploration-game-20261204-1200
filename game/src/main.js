@@ -1,284 +1,171 @@
-// main.js — Halcyon Drift: the game loop, camera, collisions, docking and
-// the state machine (title → playing → paused / complete / stranded).
-
-import { buildWorld, nearestPlanet, nextObjective } from './world.js';
-import { newShip, stepShip, clampToWorld, drawShip, SHIP } from './ship.js';
-import { createInput, thrustVector, wasPressed, endFrame } from './input.js';
-import { newSurvey, stepScan, logDiscovery, computeScore, SCAN_RANGE } from './scan.js';
-import {
-  drawBackground, drawStar, drawPlanet, drawAsteroids, drawStation,
-  drawRoute, drawMinimap,
-} from './render.js';
-import { drawHud, drawLog, drawActionPrompt, drawLowFuel, drawScreen } from './hud.js';
-import {
-  createAudio, ensureAudio, playTone, playScanTick, playDiscovery,
-  playThud, playRefuel, playAlarm, setThrustHum,
-} from './audio.js';
-import { applyShot } from './shots.js';
+// Starfall Survey — the browser wiring: the canvas, the HUD, the screens and
+// the frame loop. The rules live in game.js; this file only shows them and
+// turns keys and clicks into the held inputs the simulation reads.
+import { FIELD, MISSION, STEP } from './config.js';
+import { WORLD_SEED } from './system.js';
+import { createGame, resetGame, stepGame, targetShare } from './game.js';
+import { drawScene, puffExhaust, burstScan } from './draw.js';
+import { createInput, steerVector, wantsBoost, wantsScan, wantsHarvest, consumePress, endFrame } from './input.js';
+import { playSound, setMuted, isMuted } from './audio.js';
+import { gameForPage } from './shots.js';
+import { surveyCount } from './scan.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
-const statusEl = document.getElementById('status');
-const params = new URLSearchParams(window.location.search);
-const SEED = Number(params.get('seed') || 20261204);
-
-const view = { w: 1280, h: 720 };
-function resize() {
-  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-  view.w = window.innerWidth;
-  view.h = window.innerHeight;
-  canvas.width = Math.floor(view.w * dpr);
-  canvas.height = Math.floor(view.h * dpr);
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-}
-window.addEventListener('resize', resize);
-resize();
+const $ = (id) => document.getElementById(id);
+const els = {
+  credits: $('credits'), fuel: $('fuel'), fuelbar: $('fuelbar').firstElementChild,
+  hull: $('hull'), hullbar: $('hullbar').firstElementChild,
+  cargo: $('cargo'), cargovalue: $('cargovalue'), clock: $('clock'),
+  target: $('target'), targetbar: $('targetbar').firstElementChild,
+  loglist: $('loglist'), surveycount: $('surveycount'),
+  flash: $('flash'), objective: $('objective'), screen: $('screen'), screencard: $('screencard'),
+  status: $('status'),
+};
 
 const input = createInput(canvas);
-const audio = createAudio();
+const params = new URLSearchParams(window.location.search);
+const seedParam = Number(params.get('seed') || '');
+const seed = Number.isFinite(seedParam) && seedParam > 0 ? Math.floor(seedParam) : WORLD_SEED;
+const { game, staged } = gameForPage(seed);
 
-let world;
-let ship;
-let survey;
-let screen;           // 'title' | 'playing' | 'paused' | 'complete' | 'stranded'
-let strandedReason = '';
-let target = null;    // planet the player clicked, for the route line
-let camera = { x: 0, y: 0 };
-let lastTick = 0;
-let lastAlarm = 0;
-let docked = false;
-let refuelLogged = false;
+let lastSound = '';
+let lastScanDone = false;
 
-/** Start (or restart) the whole survey from scratch. */
-function startGame() {
-  world = buildWorld(SEED);
-  ship = newShip(world);
-  survey = newSurvey();
-  screen = 'title';
-  strandedReason = '';
-  target = null;
-  docked = false;
-  refuelLogged = false;
-  const shot = params.get('shot');
-  if (shot) {
-    screen = applyShot(shot, world, ship, survey);
-    survey.startedAt = 0;
+function fmtClock(seconds) {
+  const s = Math.max(0, Math.ceil(seconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function renderHud() {
+  const ship = game.ship;
+  els.credits.textContent = Math.floor(ship.credits);
+  els.fuel.textContent = Math.floor(ship.fuel);
+  els.fuelbar.style.width = `${Math.max(0, ship.fuel)}%`;
+  els.hull.textContent = Math.floor(ship.hull);
+  els.hullbar.style.width = `${Math.max(0, ship.hull)}%`;
+  els.cargo.textContent = ship.cargo;
+  els.cargovalue.textContent = ship.cargoValue;
+  els.clock.textContent = fmtClock(game.timeLeft);
+  els.target.textContent = `${Math.floor(ship.credits)} / ${MISSION.targetCredits}`;
+  els.targetbar.style.width = `${targetShare(game) * 100}%`;
+  const counts = surveyCount(game.system);
+  els.surveycount.textContent = `Surveyed ${counts.scanned}/${counts.total} worlds · harvested ${counts.harvested}`;
+  const items = game.survey.log.map((e) => `<li><span class="t">${e.at}</span>${e.text}</li>`).join('');
+  if (els.loglist.dataset.rendered !== items) {
+    els.loglist.innerHTML = items;
+    els.loglist.dataset.rendered = items;
   }
-  centreCamera();
-}
-
-function centreCamera() {
-  camera.x = Math.max(0, Math.min(world.width - view.w, ship.x - view.w / 2));
-  camera.y = Math.max(0, Math.min(world.height - view.h, ship.y - view.h / 2));
-}
-
-/** Announce a discovery to screen readers. */
-function announce(text) {
-  statusEl.textContent = text;
-}
-
-/** Move the camera smoothly toward the ship. */
-function followCamera(dt) {
-  const tx = Math.max(0, Math.min(world.width - view.w, ship.x - view.w / 2));
-  const ty = Math.max(0, Math.min(world.height - view.h, ship.y - view.h / 2));
-  const k = 1 - Math.exp(-4 * dt);
-  camera.x += (tx - camera.x) * k;
-  camera.y += (ty - camera.y) * k;
-}
-
-/** Asteroids orbit the star; a hit costs hull and bounces the ship off. */
-function stepAsteroids(dt, now) {
-  for (const a of world.asteroids) {
-    const dx = a.x - world.center.x;
-    const dy = a.y - world.center.y;
-    const r = Math.hypot(dx, dy) || 1;
-    let ang = Math.atan2(dy, dx);
-    ang += (14 / r) * dt; // slow orbital drift
-    a.x = world.center.x + Math.cos(ang) * r;
-    a.y = world.center.y + Math.sin(ang) * r;
-    a.angle += a.spin * dt;
-
-    const gap = Math.hypot(a.x - ship.x, a.y - ship.y);
-    if (gap < a.radius + 16 && now > ship.invulnerableUntil) {
-      ship.hull = Math.max(0, ship.hull - 12);
-      ship.invulnerableUntil = now + 1.5;
-      // Bounce away from the rock.
-      const nx = (ship.x - a.x) / (gap || 1);
-      const ny = (ship.y - a.y) / (gap || 1);
-      ship.vx = nx * 220;
-      ship.vy = ny * 220;
-      playThud(audio);
-      logDiscovery(survey, `Asteroid strike — hull down to ${Math.ceil(ship.hull)}.`, 'warn');
-      announce(`Asteroid strike. Hull ${Math.ceil(ship.hull)}.`);
-    }
-  }
-}
-
-/** Docking at Beacon Halcyon: hold E inside the dock ring to refuel. */
-function stepDock(dt, scanning) {
-  const d = Math.hypot(ship.x - world.station.x, ship.y - world.station.y);
-  const inDock = d < world.station.dockRange;
-  if (inDock && scanning && ship.fuel < SHIP.maxFuel) {
-    docked = true;
-    ship.fuel = Math.min(SHIP.maxFuel, ship.fuel + 22 * dt);
-    if (ship.fuel >= SHIP.maxFuel && !refuelLogged) {
-      refuelLogged = true;
-      playRefuel(audio);
-      logDiscovery(survey, 'Docked at Beacon Halcyon — tanks refilled to 100.', 'info');
-      announce('Docked at Beacon Halcyon. Tanks refilled.');
-    }
+  if (game.survey.message && game.time < game.survey.messageUntil) {
+    els.flash.style.display = 'block';
+    els.flash.textContent = game.survey.message;
   } else {
-    docked = false;
-    if (!inDock) refuelLogged = false;
+    els.flash.style.display = 'none';
   }
-  return inDock;
+  const next = game.system.planets.find((p) => !p.scanned) || game.system.planets.find((p) => !p.harvested);
+  els.objective.innerHTML = next
+    ? `Objective: reach <b>${next.name}</b> — ${next.scanned ? 'hold Q to harvest' : 'hold E to scan'} · sell cargo at a station · <b>${MISSION.targetCredits} cr</b> before the clock ends`
+    : `Objective: sell your cargo at a station to reach <b>${MISSION.targetCredits} cr</b>`;
 }
 
-function update(dt, now) {
-  survey.elapsed += dt;
-
-  // The first key press or click unlocks audio (a user gesture is required
-  // before the browser lets an AudioContext start).
-  if (input.pressed.size > 0 || input.mouse.clicked) audio.unlocked = true;
-
-  // Global keys, whatever the screen.
-  if (wasPressed(input, 'm')) {
-    audio.enabled = !audio.enabled;
-    if (!audio.enabled) setThrustHum(audio, false);
+function showScreen(kind) {
+  const ship = game.ship;
+  const counts = surveyCount(game.system);
+  if (kind === 'title') {
+    els.screencard.innerHTML = `<h1>STARFALL SURVEY</h1>
+      <p>Seven worlds orbit the star Helix. You fly the survey ship <b>SV Halcyon</b> with one tank of fuel and five minutes on the clock: scan the worlds, harvest what they hold, sell the cargo at a station, and bank <b>${MISSION.targetCredits} credits</b> before time runs out. The outer worlds pay best — and cost the most fuel to reach.</p>
+      <p class="keys"><b>WASD / arrows</b> thrust &nbsp;·&nbsp; <b>Shift</b> boost &nbsp;·&nbsp; <b>E</b> scan &nbsp;·&nbsp; <b>Q</b> harvest / scoop &nbsp;·&nbsp; <b>click</b> set a waypoint &nbsp;·&nbsp; <b>M</b> mute</p>
+      <p>Press <b>Enter</b> or click to launch.</p>`;
+  } else if (kind === 'win') {
+    els.screencard.innerHTML = `<h1>SURVEY COMPLETE</h1>
+      <p>The hold is full, the log is rich, and the Helix system is mapped. You banked <b>${Math.floor(ship.credits)} credits</b> with ${counts.scanned} worlds surveyed and ${counts.harvested} harvested, in ${fmtClock(MISSION.seconds - game.timeLeft)} of flight time.</p>
+      <p>Press <b>R</b> to fly again.</p>`;
+  } else if (kind === 'over') {
+    const why = game.outcome === 'stranded'
+      ? 'Out of fuel, adrift between the worlds.'
+      : game.outcome === 'wrecked'
+        ? 'The hull gave out under the beating it took.'
+        : 'The mission clock ran out before the target was banked.';
+    els.screencard.innerHTML = `<h1>MISSION OVER</h1>
+      <p>${why}</p>
+      <p>You banked <b>${Math.floor(ship.credits)} credits</b> of the ${MISSION.targetCredits} target, surveyed ${counts.scanned} worlds and harvested ${counts.harvested}.</p>
+      <p>Press <b>R</b> to try another route.</p>`;
   }
-  if (wasPressed(input, 'r')) { startGame(); screen = 'playing'; return; }
-
-  if (screen === 'title') {
-    if (wasPressed(input, 'enter') || wasPressed(input, ' ') || input.mouse.clicked) {
-      ensureAudio(audio);
-      screen = 'playing';
-      announce('Survey launched. Fly to a planet and hold E to scan it.');
-    }
-    return;
-  }
-  if (screen === 'paused') {
-    if (wasPressed(input, 'p') || wasPressed(input, 'escape')) screen = 'playing';
-    return;
-  }
-  if (screen !== 'playing') return;
-
-  if (wasPressed(input, 'p') || wasPressed(input, 'escape')) { screen = 'paused'; return; }
-
-  // Mouse: click a planet to set a course, click empty space to clear it.
-  if (input.mouse.clicked) {
-    ensureAudio(audio);
-    const wx = input.mouse.x + camera.x;
-    const wy = input.mouse.y + camera.y;
-    let hit = null;
-    for (const p of world.planets) {
-      if (Math.hypot(p.x - wx, p.y - wy) < p.radius + 34) { hit = p; break; }
-    }
-    target = hit;
-    if (hit) playTone(audio, 660, 0.08, 'sine', 0.06);
-  }
-
-  const thrust = thrustVector(input);
-  const burning = stepShip(ship, thrust, dt);
-  setThrustHum(audio, burning);
-  clampToWorld(ship, world);
-  followCamera(dt);
-  stepAsteroids(dt, now);
-
-  const scanning = input.keys.has('e') || input.mouse.down;
-  const inDock = stepDock(dt, scanning);
-  const near = nearestPlanet(world, ship.x, ship.y);
-  const inScanRange = near.planet && !near.planet.surveyed && near.gap <= SCAN_RANGE;
-  const done = stepScan(world, ship, survey, scanning && !inDock, dt);
-  if (done) {
-    playDiscovery(audio);
-    announce(`${done.name} surveyed. ${done.blurb}`);
-  }
-  if (inScanRange && scanning) {
-    const frac = near.planet.scanProgress;
-    if (Math.floor(now * 6) !== lastTick) {
-      lastTick = Math.floor(now * 6);
-      playScanTick(audio, frac);
-    }
-  }
-
-  // Low-fuel alarm, at most once every 4 seconds.
-  if (ship.fuel < 20 && now - lastAlarm > 4) {
-    lastAlarm = now;
-    playAlarm(audio);
-  }
-
-  // Lose states: hull gone, or out of fuel and becalmed far from home.
-  if (ship.hull <= 0) {
-    survey.score = computeScore(survey, ship);
-    strandedReason = 'The hull gave out in the dark between worlds.';
-    screen = 'stranded';
-    setThrustHum(audio, false);
-    return;
-  }
-  const speed = Math.hypot(ship.vx, ship.vy);
-  const homeD = Math.hypot(ship.x - world.station.x, ship.y - world.station.y);
-  if (ship.fuel <= 0 && speed < 6 && homeD > world.station.dockRange) {
-    survey.score = computeScore(survey, ship);
-    strandedReason = 'Out of fuel, drifting far from any help. The survey ends here.';
-    screen = 'stranded';
-    setThrustHum(audio, false);
-    return;
-  }
-
-  // Win state: every world charted.
-  if (survey.surveyed >= 8) {
-    survey.score = computeScore(survey, ship);
-    screen = 'complete';
-    setThrustHum(audio, false);
-    playDiscovery(audio);
-    announce('Survey complete. All eight worlds charted.');
-  }
+  els.screen.style.display = kind === 'play' ? 'none' : 'flex';
+  els.status.textContent = els.screencard.textContent;
 }
 
-function render(now) {
-  drawBackground(ctx, world, camera, view, now);
-  drawStar(ctx, world, camera, view);
-  drawStation(ctx, world, camera, view, now);
-  drawAsteroids(ctx, world, camera, view, now);
-  const objective = nextObjective(world);
-  for (const p of world.planets) {
-    drawPlanet(ctx, p, camera, view, now, objective === p || target === p);
-  }
-  if (target && screen === 'playing') {
-    drawRoute(ctx, ship.x, ship.y, target.x, target.y, camera);
-  }
-  drawShip(ctx, ship, now, camera);
-
-  if (screen === 'playing' || screen === 'paused') {
-    drawHud(ctx, ship, survey, objective, view, ship.fuel < 20);
-    drawLog(ctx, survey, view);
-    drawMinimap(ctx, world, ship, view);
-    const near = nearestPlanet(world, ship.x, ship.y);
-    const inDock = Math.hypot(ship.x - world.station.x, ship.y - world.station.y) < world.station.dockRange;
-    if (inDock && ship.fuel < SHIP.maxFuel) {
-      drawActionPrompt(ctx, view, 'DOCKED — hold E to refuel', ship.fuel / SHIP.maxFuel);
-    } else if (near.planet && !near.planet.surveyed && near.gap <= SCAN_RANGE) {
-      drawActionPrompt(ctx, view, `SCANNING ${near.planet.name.toUpperCase()} — hold E`, near.planet.scanProgress);
-    }
-    if (ship.fuel < 20 && screen === 'playing') drawLowFuel(ctx, view, now);
-  }
-
-  if (screen === 'title') drawScreen(ctx, view, 'title');
-  else if (screen === 'paused') drawScreen(ctx, view, 'paused');
-  else if (screen === 'complete') drawScreen(ctx, view, 'complete', { score: survey.score, survey, ship });
-  else if (screen === 'stranded') drawScreen(ctx, view, 'stranded', { score: survey.score, survey, reason: strandedReason });
+function heldInput() {
+  return {
+    steer: steerVector(input),
+    boost: wantsBoost(input),
+    scan: wantsScan(input),
+    harvest: wantsHarvest(input),
+  };
 }
 
-let lastTime = performance.now();
-function frame(nowMs) {
-  const now = nowMs / 1000;
-  const dt = Math.min(0.05, (nowMs - lastTime) / 1000);
-  lastTime = nowMs;
-  update(dt, now);
-  render(now);
-  endFrame(input);
+let last = performance.now();
+let acc = 0;
+
+function frame(now) {
   requestAnimationFrame(frame);
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+
+  if (staged !== null) {
+    // A staged screenshot scene: draw it once and hold the frame still.
+    drawScene(ctx, game.system, game.ship, game.survey, game.waypoint, game.time, 0);
+    renderHud();
+    showScreen(staged.screen === 'title' ? 'title' : staged.screen === 'win' ? 'win' : staged.screen === 'over' ? 'over' : 'play');
+    return;
+  }
+
+  if (game.screen === 'title') {
+    if (consumePress(input, 'start') || input.clicked) {
+      game.screen = 'play';
+      input.clicked = false;
+    }
+    drawScene(ctx, game.system, game.ship, game.survey, game.waypoint, game.time, dt);
+    showScreen('title');
+    endFrame(input);
+    return;
+  }
+  if (game.screen === 'win' || game.screen === 'over') {
+    if (consumePress(input, 'restart')) {
+      resetGame(game);
+      showScreen('play');
+    }
+    drawScene(ctx, game.system, game.ship, game.survey, game.waypoint, game.time, dt);
+    showScreen(game.screen);
+    endFrame(input);
+    return;
+  }
+
+  if (consumePress(input, 'mute')) setMuted(!isMuted());
+  acc += dt;
+  while (acc >= STEP) {
+    acc -= STEP;
+    const held = heldInput();
+    const event = stepGame(game, held, STEP);
+    if (event !== '') {
+      if (event === 'scanDone' && game.survey.scanTarget) burstScan(game.survey.scanTarget.x, game.survey.scanTarget.y, '#4fc3f7');
+      if (event !== lastSound || event === 'scanDone' || event === 'harvest') playSound(event);
+      lastSound = event;
+    }
+    if (game.ship.thrusting) puffExhaust(game.ship);
+    if (game.survey.scanTarget && !lastScanDone) lastScanDone = true;
+    if (!game.survey.scanTarget) lastScanDone = false;
+  }
+  drawScene(ctx, game.system, game.ship, game.survey, input.waypoint, game.time, dt);
+  game.waypoint = input.waypoint;
+  renderHud();
+  showScreen('play');
+  endFrame(input);
 }
 
-startGame();
+input.onFirstGesture = () => {
+  if (game.screen === 'title') game.screen = 'play';
+};
+renderHud();
+showScreen(staged !== null && staged.screen === 'title' ? 'title' : 'play');
 requestAnimationFrame(frame);

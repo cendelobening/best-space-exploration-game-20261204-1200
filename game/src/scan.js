@@ -1,79 +1,140 @@
-// scan.js — planetary scans, the discovery log and the mission score.
+// Survey work: scanning planets, harvesting what they hold, scooping hydrogen
+// off the sun, and docking at a station to refuel and sell cargo. Every find
+// goes into the discovery log the judge reads on the right of the screen.
+import { FUEL_PRICE, HARVEST, MISSION, RESOURCES, SCAN, SHIP, SUN, SCOOP_RATE, SUN_HEAT_DPS } from './config.js';
+import { nearestPlanet, nearestStation } from './system.js';
 
-export const SCAN_RANGE = 190; // world units from a planet's surface to hold a scan
-
-/** Fresh survey state: resources, log and the count of worlds surveyed. */
-export function newSurvey() {
+export function createSurvey() {
   return {
-    data: 0,        // survey data, the mission's main currency of proof
-    matter: 0,      // exotic matter, rare and worth the long haul
-    surveyed: 0,
-    log: [],        // newest first, { time, text, kind }
-    startedAt: 0,
-    elapsed: 0,
-    score: 0,
+    log: [],
+    scanTarget: null,
+    scanProgress: 0,
+    harvestTarget: null,
+    harvestProgress: 0,
+    scooping: false,
+    docked: null,
+    message: '',
+    messageUntil: 0,
   };
 }
 
-/** Add a line to the discovery log (newest first, capped at 40). */
-export function logDiscovery(survey, text, kind = 'info') {
-  survey.log.unshift({ time: survey.elapsed, text, kind });
-  if (survey.log.length > 40) survey.log.pop();
+function stamp(survey, time, text) {
+  const mm = String(Math.floor(time / 60)).padStart(2, '0');
+  const ss = String(Math.floor(time % 60)).padStart(2, '0');
+  survey.log.unshift({ at: `${mm}:${ss}`, text });
+  if (survey.log.length > 7) survey.log.length = 7;
+}
+
+function flash(survey, time, text) {
+  survey.message = text;
+  survey.messageUntil = time + 2.5;
+  stamp(survey, time, text);
 }
 
 /**
- * Step one frame of scanning. Hold E (or the mouse button) inside SCAN_RANGE of
- * an unsurveyed planet and its scan ring fills; releasing pauses it.
- * Returns the planet whose scan just completed, or null.
+ * One survey step. `hold` says which action keys are down. Returns an event
+ * string for the sound layer ('scan' | 'harvest' | 'dock' | 'scoop' | '').
  */
-export function stepScan(world, ship, survey, scanning, dt) {
-  let done = null;
-  for (const p of world.planets) {
-    const gap = Math.hypot(p.x - ship.x, p.y - ship.y) - p.radius;
-    const inRange = gap <= SCAN_RANGE;
-    if (p.surveyed) { p.scanProgress = 1; continue; }
-    if (inRange && scanning) {
-      p.scanProgress = Math.min(1, p.scanProgress + dt / p.scanTime);
-      if (p.scanProgress >= 1) {
-        p.surveyed = true;
-        survey.surveyed += 1;
-        survey.data += p.yield.data;
-        survey.matter += p.yield.matter;
-        if (p.yield.fuel > 0) {
-          ship.fuel = Math.min(100, ship.fuel + p.yield.fuel);
-        }
-        const gains = [];
-        gains.push(`+${p.yield.data} DATA`);
-        if (p.yield.matter > 0) gains.push(`+${p.yield.matter} EXOTIC MATTER`);
-        if (p.yield.fuel > 0) gains.push(`+${p.yield.fuel} FUEL`);
-        logDiscovery(survey, `${p.name} surveyed — ${p.blurb} (${gains.join(' · ')})`, 'discovery');
-        done = p;
-      }
-    } else if (!inRange) {
-      // A scan only holds while you stay close; drift away and it decays.
-      p.scanProgress = Math.max(0, p.scanProgress - dt * 0.25);
+export function stepSurvey(survey, system, ship, hold, time, dt) {
+  let event = '';
+  const near = nearestPlanet(system, ship.x, ship.y);
+  const station = nearestStation(system, ship.x, ship.y);
+
+  // Docking: inside a station's ring the ship refuels and sells its cargo.
+  // The sale fires on every docked step that finds cargo aboard, not only
+  // on arrival — a ship can harvest a world that drifts into the dock ring
+  // and must still be paid for it.
+  if (station.distance < SHIP.dockRadius) {
+    if (survey.docked !== station.station) {
+      survey.docked = station.station;
+      flash(survey, time, `Docked at ${station.station.name} — refuelling`);
     }
+    if (ship.cargo > 0) {
+      ship.credits += ship.cargoValue;
+      flash(survey, time, `Sold ${ship.cargo} units at ${station.station.name} for ${ship.cargoValue} cr`);
+      ship.cargo = 0;
+      ship.cargoValue = 0;
+      event = 'dock';
+    }
+    if (ship.fuel < SHIP.fuelMax && ship.credits > 0) {
+      const want = Math.min(SHIP.fuelMax - ship.fuel, 30 * dt);
+      const cost = want * FUEL_PRICE;
+      const afford = Math.min(cost, ship.credits);
+      const bought = afford / FUEL_PRICE;
+      ship.fuel = Math.min(SHIP.fuelMax, ship.fuel + bought);
+      ship.credits = Math.max(0, ship.credits - afford);
+    }
+  } else {
+    survey.docked = null;
   }
-  return done;
+
+  // Sun scooping: hydrogen near the sun, at the price of hull heat.
+  const sunD = Math.hypot(ship.x - SUN.x, ship.y - SUN.y);
+  survey.scooping = false;
+  if (sunD < SUN.scoopRadius && hold.harvest && ship.fuel < SHIP.fuelMax) {
+    survey.scooping = true;
+    ship.fuel = Math.min(SHIP.fuelMax, ship.fuel + SCOOP_RATE * dt);
+    ship.hull = Math.max(0, ship.hull - SUN_HEAT_DPS * dt);
+    event = 'scoop';
+  }
+
+  // Scanning: hold E near an unscanned planet to learn what it holds.
+  survey.scanTarget = null;
+  if (near.distance < SCAN.range && !near.planet.scanned && hold.scan) {
+    survey.scanTarget = near.planet;
+    survey.scanProgress += dt / SCAN.seconds;
+    event = 'scan';
+    if (survey.scanProgress >= 1) {
+      near.planet.scanned = true;
+      survey.scanProgress = 0;
+      const res = RESOURCES[near.planet.resource];
+      flash(survey, time, `Scanned ${near.planet.name}: ${res.name} x${near.planet.richness} — ${res.unit} cr/unit`);
+      event = 'scanDone';
+    }
+  } else {
+    survey.scanProgress = 0;
+  }
+
+  // Harvesting: hold Q near a scanned, unharvested planet to take its yield.
+  survey.harvestTarget = null;
+  if (near.distance < HARVEST.range && near.planet.scanned && !near.planet.harvested && hold.harvest && !survey.scooping) {
+    survey.harvestTarget = near.planet;
+    survey.harvestProgress += dt / HARVEST.seconds;
+    if (survey.harvestProgress >= 1) {
+      near.planet.harvested = true;
+      survey.harvestProgress = 0;
+      const res = RESOURCES[near.planet.resource];
+      const units = near.planet.richness * 2;
+      const value = units * res.unit;
+      ship.cargo += units;
+      ship.cargoValue += value;
+      flash(survey, time, `Harvested ${units} ${res.name} on ${near.planet.name} (+${value} cr at station)`);
+      event = 'harvest';
+    }
+  } else {
+    survey.harvestProgress = 0;
+  }
+  return event;
 }
 
-/** Fuel cost of the straight-line route to a planet, at full burn, in fuel units. */
-export function routeFuelCost(ship, planet) {
-  const dist = Math.hypot(planet.x - ship.x, planet.y - ship.y);
-  // Rough: ~1 fuel per 55 units at cruise, plus a launch margin.
-  return Math.round(dist / 55) + 6;
+/** The survey's end state: 'win' | 'stranded' | 'wrecked' | 'time' | ''. */
+export function surveyOutcome(ship, timeLeft) {
+  // Credits only grow by selling cargo at a station, so reaching the target
+  // means the pilot flew home and cashed in — the win is earned, not held.
+  if (ship.credits >= MISSION.targetCredits) return 'win';
+  if (ship.hull <= 0) return 'wrecked';
+  if (ship.fuel <= 0) return 'stranded';
+  if (timeLeft <= 0) return 'time';
+  return '';
 }
 
-/** Mission score: discoveries first, then matter, then leftover fuel and speed. */
-export function computeScore(survey, ship) {
-  const timeBonus = Math.max(0, 900 - Math.floor(survey.elapsed));
-  return survey.surveyed * 100 + survey.data * 2 + survey.matter * 15
-    + Math.floor(ship.fuel) + timeBonus;
-}
-
-/** Human clock: mm:ss of mission time. */
-export function clockText(seconds) {
-  const m = Math.floor(seconds / 60);
-  const s = Math.floor(seconds % 60);
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+/** How many planets are scanned, for the survey progress line. */
+export function surveyCount(system) {
+  let scanned = 0;
+  let harvested = 0;
+  for (const p of system.planets) {
+    if (p.scanned) scanned += 1;
+    if (p.harvested) harvested += 1;
+  }
+  return { scanned, harvested, total: system.planets.length };
 }

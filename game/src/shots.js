@@ -1,89 +1,92 @@
-// shots.js — staged demo states for the screenshots. A `?shot=<name>` URL
-// parameter puts the game straight into a readable moment: the ship beside a
-// planet mid-scan, a full discovery log, or a low-fuel run home. These are the
-// same game states a player reaches by playing; they only skip the flying.
+// The screenshot scenes behind ?shot=start|survey|haul|win. Each one plays
+// the real rules forward from a fresh system for a fixed number of steps,
+// steered by the autopilot (fly to a planet, scan it, harvest it, dock to
+// sell, refuel, repeat), so the frame is what a real game looks like and
+// the same seed always gives the same frame.
+import { STEP } from './config.js';
+import { createGame, resetGame, stepGame } from './game.js';
+import { pilotSteer, approachPoint } from './pilot.js';
+import { nearestStation } from './system.js';
 
-import { logDiscovery } from './scan.js';
+const START_SECONDS = 6;
+const SURVEY_SECONDS = 55;
+const HAUL_SECONDS = 80;
+const WIN_LIMIT_SECONDS = 900;
 
-/** Mark a planet surveyed and log it, as if the player had scanned it. */
-function pretendSurvey(world, survey, key, elapsed) {
-  const p = world.planets.find((q) => q.key === key);
-  if (!p || p.surveyed) return;
-  p.surveyed = true;
-  p.scanProgress = 1;
-  survey.surveyed += 1;
-  survey.data += p.yield.data;
-  survey.matter += p.yield.matter;
-  survey.elapsed = elapsed;
-  logDiscovery(survey, `${p.name} surveyed — ${p.blurb} (+${p.yield.data} DATA${p.yield.matter ? ` · +${p.yield.matter} EXOTIC MATTER` : ''})`, 'discovery');
+/** The pilot's current job: fly, scan, harvest, dock, or sell. */
+function planJob(game) {
+  const ship = game.ship;
+  const system = game.system;
+  // Broke or rich in cargo: go home, sell, refuel.
+  if (ship.cargo > 0 && (ship.credits + ship.cargoValue >= 600 || ship.fuel < 34)) return { kind: 'dock' };
+  if (ship.cargo >= 14) return { kind: 'dock' };
+  // Next unscanned planet, nearest first; then the nearest unharvested one.
+  let target = null;
+  for (const p of system.planets) if (!p.scanned) { target = p; break; }
+  if (target === null) for (const p of system.planets) if (!p.harvested) { target = p; break; }
+  if (target === null) return { kind: 'dock' };
+  return { kind: 'visit', planet: target };
+}
+
+function runJob(game, job, dt) {
+  const ship = game.ship;
+  const survey = game.survey;
+  if (job.kind === 'dock') {
+    const near = nearestStation(game.system, ship.x, ship.y);
+    const st = near.station;
+    const d = Math.hypot(st.x - ship.x, st.y - ship.y);
+    if (d < 60) {
+      // Parked: wait for the sale and a full tank, then leave.
+      if (ship.cargo === 0 && ship.fuel > 92) return { steer: { x: 0, y: 0 }, boost: false, scan: false, harvest: false };
+      return { steer: { x: 0, y: 0 }, boost: false, scan: false, harvest: false };
+    }
+    const s = pilotSteer(ship, st.x, st.y, 120, game.system.asteroids);
+    return { steer: { x: s.x, y: s.y }, boost: s.boost, scan: false, harvest: false };
+  }
+  const p = job.planet;
+  const d = Math.hypot(p.x - ship.x, p.y - ship.y) - p.size;
+  if (!p.scanned && d < 140) {
+    return { steer: { x: 0, y: 0 }, boost: false, scan: true, harvest: false };
+  }
+  if (p.scanned && !p.harvested && d < 88) {
+    return { steer: { x: 0, y: 0 }, boost: false, scan: false, harvest: true };
+  }
+  const point = approachPoint(p, ship.x, ship.y);
+  const s = pilotSteer(ship, point.x, point.y, 120, game.system.asteroids);
+  return { steer: { x: s.x, y: s.y }, boost: s.boost, scan: false, harvest: false };
 }
 
 /**
- * Put the world into one of the screenshot moments. Returns the screen the
- * game should open on ('title' or 'playing'). Unknown names play normally.
+ * Set the game to the named scene and return the screen to draw over it.
+ * Unknown names stage the title scene.
  */
-export function applyShot(shot, world, ship, survey) {
-  if (shot === 'cover') {
-    // Title screen over the ship parked at Beacon Halcyon, star behind.
-    ship.x = world.station.x + 90;
-    ship.y = world.station.y + 60;
-    ship.angle = -0.5;
-    return 'title';
+export function stageShot(name, game) {
+  resetGame(game);
+  if (name !== 'survey' && name !== 'haul' && name !== 'win') {
+    for (let i = 0; i < START_SECONDS / STEP; i += 1) {
+      stepGame(game, { steer: { x: 0, y: 0 }, boost: false, scan: false, harvest: false }, STEP);
+    }
+    game.screen = 'title';
+    return { screen: 'title' };
   }
-  if (shot === 'scan') {
-    // Mid-scan of Thalassa, two worlds already charted.
-    pretendSurvey(world, survey, 'vireo', 142);
-    pretendSurvey(world, survey, 'cinder', 260);
-    const target = world.planets.find((p) => p.key === 'thalassa');
-    ship.x = target.x - target.radius - 120;
-    ship.y = target.y + 40;
-    ship.vx = 12;
-    ship.vy = -6;
-    ship.angle = 0.3;
-    target.scanProgress = 0.55;
-    survey.elapsed = 341;
-    survey.data = 22;
-    survey.matter = 6;
-    ship.fuel = 74;
-    return 'playing';
+  const limit = name === 'win' ? WIN_LIMIT_SECONDS : name === 'haul' ? HAUL_SECONDS : SURVEY_SECONDS;
+  for (let i = 0; i < limit / STEP; i += 1) {
+    if (game.screen !== 'play') break;
+    // The haul scene is a rich mid-game frame, not the victory screen: stop
+    // while the hold is nearly full and the target is still ahead.
+    if (name === 'haul' && game.ship.credits >= 420) break;
+    const held = runJob(game, planJob(game), STEP);
+    stepGame(game, held, STEP);
   }
-  if (shot === 'log') {
-    // Deep in the Reach: five worlds charted, the log full, Kestrel ahead.
-    pretendSurvey(world, survey, 'vireo', 142);
-    pretendSurvey(world, survey, 'cinder', 260);
-    pretendSurvey(world, survey, 'thalassa', 410);
-    pretendSurvey(world, survey, 'mire', 588);
-    pretendSurvey(world, survey, 'kestrel', 790);
-    const target = world.planets.find((p) => p.key === 'lumen');
-    ship.x = (world.planets.find((p) => p.key === 'kestrel').x + target.x) / 2;
-    ship.y = (world.planets.find((p) => p.key === 'kestrel').y + target.y) / 2 - 120;
-    ship.vx = 90;
-    ship.vy = -40;
-    ship.angle = 0.6;
-    survey.elapsed = 812;
-    survey.data = 70;
-    survey.matter = 20;
-    ship.fuel = 58;
-    ship.hull = 82;
-    return 'playing';
-  }
-  if (shot === 'fuel') {
-    // Nearly dry on the long leg home: fuel 9, hull scarred, station in sight.
-    pretendSurvey(world, survey, 'vireo', 142);
-    pretendSurvey(world, survey, 'cinder', 260);
-    pretendSurvey(world, survey, 'thalassa', 410);
-    logDiscovery(survey, 'Hull breach in the Kestrel belt — asteroid strike, hull down to 41.', 'warn');
-    ship.x = world.station.x + 420;
-    ship.y = world.station.y - 260;
-    ship.vx = -60;
-    ship.vy = 30;
-    ship.angle = Math.PI - 0.4;
-    survey.elapsed = 640;
-    survey.data = 38;
-    survey.matter = 6;
-    ship.fuel = 9;
-    ship.hull = 41;
-    return 'playing';
-  }
-  return 'title';
+  if (game.screen === 'play') game.screen = name === 'win' && game.outcome === 'win' ? 'win' : 'play';
+  return { screen: game.screen, outcome: game.outcome };
+}
+
+/** A fresh game for the browser to play, staged when ?shot= names a scene. */
+export function gameForPage(seed) {
+  const game = createGame(seed);
+  const params = new URLSearchParams(window.location.search);
+  const shot = params.get('shot');
+  if (shot) return { game, staged: stageShot(shot, game) };
+  return { game, staged: null };
 }

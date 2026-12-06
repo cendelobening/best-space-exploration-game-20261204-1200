@@ -1,67 +1,89 @@
-// input.js — keyboard and mouse: thrust, scan, docking, pause, restart.
+// Keyboard and mouse input. Arrows / WASD steer, Shift boosts, E scans,
+// Q harvests or scoops, and a mouse click drops a nav waypoint the pilot can
+// follow. The game never reads a key it did not ask for.
+import { FIELD } from './config.js';
 
-/** Fresh input state, bound to one canvas element. */
+const KEYMAP = {
+  ArrowUp: 'up', KeyW: 'up',
+  ArrowDown: 'down', KeyS: 'down',
+  ArrowLeft: 'left', KeyA: 'left',
+  ArrowRight: 'right', KeyD: 'right',
+  ShiftLeft: 'boost', ShiftRight: 'boost',
+  KeyE: 'scan', KeyQ: 'harvest',
+  Enter: 'start', KeyR: 'restart', KeyM: 'mute',
+};
+
 export function createInput(canvas) {
   const input = {
     keys: new Set(),
-    mouse: { x: 0, y: 0, down: false, clicked: false, worldX: 0, worldY: 0 },
-    // Edge-triggered actions, consumed once per frame by the game loop.
+    waypoint: null,
+    clicked: false,
     pressed: new Set(),
+    onFirstGesture: null,
   };
-
-  const keyName = (e) => {
-    const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-    return k;
+  const mark = (e) => {
+    if (typeof input.onFirstGesture === 'function') input.onFirstGesture();
   };
-
   window.addEventListener('keydown', (e) => {
-    const k = keyName(e);
-    if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
-    if (!e.repeat) input.pressed.add(k);
-    input.keys.add(k);
+    const name = KEYMAP[e.code];
+    if (name === undefined) return;
+    if (!e.repeat) input.pressed.add(name);
+    input.keys.add(name);
+    if (['up', 'down', 'left', 'right'].includes(name)) e.preventDefault();
+    mark(e);
   });
-  window.addEventListener('keyup', (e) => input.keys.delete(keyName(e)));
-  window.addEventListener('blur', () => { input.keys.clear(); input.mouse.down = false; });
-
-  canvas.addEventListener('mousemove', (e) => {
-    const r = canvas.getBoundingClientRect();
-    input.mouse.x = e.clientX - r.left;
-    input.mouse.y = e.clientY - r.top;
+  window.addEventListener('keyup', (e) => {
+    const name = KEYMAP[e.code];
+    if (name !== undefined) input.keys.delete(name);
   });
-  canvas.addEventListener('mousedown', (e) => {
-    if (e.button !== 0) return;
-    input.mouse.down = true;
-    input.mouse.clicked = true;
-    const r = canvas.getBoundingClientRect();
-    input.mouse.x = e.clientX - r.left;
-    input.mouse.y = e.clientY - r.top;
+  window.addEventListener('blur', () => input.keys.clear());
+  canvas.addEventListener('pointerdown', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = FIELD.width / rect.width;
+    const scaleY = FIELD.height / rect.height;
+    input.waypoint = {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY,
+    };
+    input.clicked = true;
+    mark(e);
   });
-  window.addEventListener('mouseup', () => { input.mouse.down = false; });
-
   return input;
 }
 
-/** Thrust vector from WASD / arrow keys, normalised to length 1 at most. */
-export function thrustVector(input) {
+/** The steering wish for this frame: -1..1 on each axis, from held keys. */
+export function steerVector(input) {
   const k = input.keys;
-  let x = 0;
-  let y = 0;
-  if (k.has('a') || k.has('arrowleft')) x -= 1;
-  if (k.has('d') || k.has('arrowright')) x += 1;
-  if (k.has('w') || k.has('arrowup')) y -= 1;
-  if (k.has('s') || k.has('arrowdown')) y += 1;
-  const mag = Math.hypot(x, y);
-  if (mag > 1) { x /= mag; y /= mag; }
-  return { x, y };
+  return {
+    x: (k.has('right') ? 1 : 0) - (k.has('left') ? 1 : 0),
+    y: (k.has('down') ? 1 : 0) - (k.has('up') ? 1 : 0),
+  };
 }
 
-/** True once for the frame in which the key went down. */
-export function wasPressed(input, key) {
-  return input.pressed.has(key);
+/** True while the boost key is held. */
+export function wantsBoost(input) {
+  return input.keys.has('boost');
 }
 
-/** Clear the frame's edge-triggered presses; call at the end of each frame. */
+/** True while the scan key is held. */
+export function wantsScan(input) {
+  return input.keys.has('scan');
+}
+
+/** True while the harvest / scoop key is held. */
+export function wantsHarvest(input) {
+  return input.keys.has('harvest');
+}
+
+/** Consume a one-shot key press (start, restart, mute). */
+export function consumePress(input, name) {
+  if (!input.pressed.has(name)) return false;
+  input.pressed.delete(name);
+  return true;
+}
+
+/** Clear one-shot presses at the end of a frame. */
 export function endFrame(input) {
   input.pressed.clear();
-  input.mouse.clicked = false;
+  input.clicked = false;
 }
